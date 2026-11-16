@@ -76,7 +76,7 @@ len_traj_pred: 8
 learn_angle: False
 
 # dataset specific parameters
-image_size: [96, 96] # width, height
+image_size: [256, 256] # width, height
 datasets:
   recon:
     data_folder: /home/<username>/nomad_dataset/recon

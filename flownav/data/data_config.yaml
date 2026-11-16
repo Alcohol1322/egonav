@@ -17,3 +17,9 @@ tartan_drive:
 
 go_stanford:
   metric_waypoint_spacing: 0.12
+
+egowalk:
+  data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/egowalk"
+
+coda:
+  data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/coda"

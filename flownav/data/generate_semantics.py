@@ -17,7 +17,7 @@ from flownav.models.pmt.pmt import PMT as PMTSegmentationModel
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = PROJECT_DIR / "flownav" / "config" / "flownav.yaml"
-
+DEFAULT_DATA_CONFIG = Path(__file__).with_name("data_config.yaml")
 
 def load_model(
     backbone_path: Path,
@@ -171,7 +171,7 @@ def main(args: argparse.Namespace) -> None:
         config = yaml.safe_load(config_file)
     image_resize_size = tuple(config["image_size"])
     semantic_config = config["semantic"]
-    batch_size = semantic_config.get("batch_size", 1)
+    batch_size = semantic_config.get("batch_size")
     backbone_path = (PROJECT_DIR / semantic_config["backbone_path"]).resolve()
     pmt_path = (PROJECT_DIR / semantic_config["pmt_path"]).resolve()
 
@@ -184,20 +184,37 @@ def main(args: argparse.Namespace) -> None:
     else:
         device = torch.device(args.device)
 
-    torch.set_num_threads(min(8, os.cpu_count() or 1))
+    with args.data_config.open("r", encoding="utf-8-sig") as f:
+        data_config = yaml.safe_load(f)
+
     model = load_model(backbone_path, pmt_path, image_resize_size, device)
-    process_dataset(args.data_dir.resolve(), model, image_resize_size, batch_size, device)
+
+    for dataset_name, dataset_config in data_config.items():
+        # only process datasets that have a "data_folder" key
+        if "data_folder" not in dataset_config:
+            continue
+
+        data_dir = Path(dataset_config["data_folder"]).resolve()
+        process_dataset(
+            data_dir,
+            model,
+            image_resize_size,
+            batch_size,
+            device,
+        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--data-dir", "-i", type=Path, required=True,
-        help="process all pictures under the dataset directory",
+        "--data-config",
+        type=Path,
+        default=DEFAULT_DATA_CONFIG,
+        help="data directory configuration file,default: data_config.yaml",
     )
     parser.add_argument(
         "--config", "-c", type=Path, default=DEFAULT_CONFIG,
-        help="read image_size, gpu_ids, semantic.backbone_path and semantic.pmt_path",
+        help="read image_size, gpu_ids, semantic.backbone_path, semantic.pmt_path and batch size",
     )
     parser.add_argument(
         "--device", default="auto", help="auto、cpu、cuda or cuda:0",
