@@ -1,0 +1,8 @@
+{
+  "source_sha256": "08c60483bc63c04f533611e34bf70b120eedb7240f469bc16e9e20bf344b941d",
+  "strict_load": true,
+  "fp32_native_vs_hf_max_abs_errors": {
+    "(224, 224)": 2.6226043701171875e-06,
+    "(240, 320)": 3.337860107421875e-06
+  }
+}

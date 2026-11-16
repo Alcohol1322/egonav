@@ -5,7 +5,6 @@ import torch.nn as nn
 import torchvision.transforms.functional as TF
 import tqdm
 import wandb
-from diffusers.training_utils import EMAModel
 from torch.utils.data import DataLoader
 from torchcfm.conditional_flow_matching import ConditionalFlowMatcher
 from torchvision import transforms
@@ -18,8 +17,8 @@ from flownav.training.utils import (
     normalize_data,
     visualize_action_distribution,
     from_numpy,
+    EMAModel,
 )
-
 
 def evaluate(
     eval_type: str,

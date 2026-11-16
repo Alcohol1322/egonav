@@ -13,7 +13,6 @@ from torch.utils.data import Dataset
 
 from flownav.data.data_utils import (
     img_path_to_data,
-    calculate_sin_cos,
     get_data_path,
     to_local_coords,
 )
@@ -40,7 +39,6 @@ class ViNT_Dataset(Dataset):
         goals_per_obs: int = 1,
         normalize: bool = True,
         obs_type: str = "image",
-        goal_type: str = "image",
     ):
         # Initialize dataset parameters
         self.data_folder = data_folder
@@ -81,7 +79,6 @@ class ViNT_Dataset(Dataset):
         self.goals_per_obs = goals_per_obs
         self.normalize = normalize
         self.obs_type = obs_type
-        self.goal_type = goal_type
 
         # load data/data_config.yaml
         with open(
@@ -102,9 +99,9 @@ class ViNT_Dataset(Dataset):
         self._build_caches()
 
         if self.learn_angle:
-            self.num_action_params = 3
+            self.num_action_params = 9
         else:
-            self.num_action_params = 2
+            self.num_action_params = 3
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -133,9 +130,18 @@ class ViNT_Dataset(Dataset):
             with lmdb.open(cache_filename, map_size=2**40) as image_cache:
                 with image_cache.begin(write=True) as txn:
                     for traj_name, time in tqdm_iterator:
-                        image_path = get_data_path(self.data_folder, traj_name, time)
-                        with open(image_path, "rb") as f:
-                            txn.put(image_path.encode(), f.read())
+
+                        rgb_path = get_data_path(self.data_folder, traj_name, time, data_type="rgb")
+                        depth_path = get_data_path(self.data_folder, traj_name, time, data_type="depth")
+                        semantic_path = get_data_path(self.data_folder, traj_name, time, data_type="semantic")
+
+                        with open(rgb_path, "rb") as f:
+                            txn.put(rgb_path.encode(), f.read())
+                        with open(depth_path, "rb") as f:
+                            txn.put(depth_path.encode(), f.read())
+                        with open(semantic_path, "rb") as f:
+                            txn.put(semantic_path.encode(), f.read())
+
 
         # Reopen the cache file in read-only mode
         self._image_cache: lmdb.Environment = lmdb.open(
@@ -156,9 +162,7 @@ class ViNT_Dataset(Dataset):
                 goals_index.append((traj_name, goal_time))
 
             begin_time = self.context_size * self.waypoint_spacing
-            end_time = (
-                traj_len - self.end_slack - self.len_traj_pred * self.waypoint_spacing
-            )
+            end_time = traj_len - self.end_slack - self.len_traj_pred * self.waypoint_spacing
             for curr_time in range(begin_time, end_time):
                 max_goal_distance = min(
                     self.max_dist_cat * self.waypoint_spacing, traj_len - curr_time - 1
@@ -167,17 +171,6 @@ class ViNT_Dataset(Dataset):
 
         return samples_index, goals_index
 
-    def _sample_goal(self, trajectory_name, curr_time, max_goal_dist):
-        goal_offset = np.random.randint(0, max_goal_dist + 1)
-        if goal_offset == 0:
-            trajectory_name, goal_time = self._sample_negative()
-            return trajectory_name, goal_time, True
-        else:
-            goal_time = curr_time + int(goal_offset * self.waypoint_spacing)
-            return trajectory_name, goal_time, False
-
-    def _sample_negative(self):
-        return self.goals_index[np.random.randint(0, len(self.goals_index))]
 
     def _load_index(self) -> None:
         index_to_data_path = os.path.join(
@@ -197,70 +190,63 @@ class ViNT_Dataset(Dataset):
             with open(index_to_data_path, "wb") as f:
                 pickle.dump((self.index_to_data, self.goals_index), f)
 
-    def _load_image(self, trajectory_name, time):
-        image_path = get_data_path(self.data_folder, trajectory_name, time)
+    def _load_image(self, trajectory_name, time, data_type: str = "rgb"):
+        image_path = get_data_path(self.data_folder, trajectory_name, time, data_type)
 
         try:
             with self._image_cache.begin() as txn:
                 image_buffer = txn.get(image_path.encode())
                 image_bytes = bytes(image_buffer)
             image_bytes = io.BytesIO(image_bytes)
-            return img_path_to_data(image_bytes, self.image_size)
+            return img_path_to_data(image_bytes, self.image_size, data_type=data_type)
         except TypeError:
             click.echo(click.style(f"Failed to load image {image_path}", fg="red"))
 
-    def _compute_actions(self, traj_data, curr_time, goal_time):
+    def _compute_actions(self, traj_data, curr_time):
         start_index = curr_time
         end_index = curr_time + self.len_traj_pred * self.waypoint_spacing + 1
-        yaw = traj_data["yaw"][start_index : end_index : self.waypoint_spacing]
-        positions = traj_data["position"][
-            start_index : end_index : self.waypoint_spacing
-        ]
-        goal_pos = traj_data["position"][min(goal_time, len(traj_data["position"]) - 1)]
+        rotation_6d = traj_data["rotation_6d"][start_index : end_index : self.waypoint_spacing]
+        positions = traj_data["position"][start_index : end_index : self.waypoint_spacing]
 
-        if len(yaw.shape) == 2:
-            yaw = yaw.squeeze(1)
-
-        if yaw.shape != (self.len_traj_pred + 1,):
-            const_len = self.len_traj_pred + 1 - yaw.shape[0]
-            yaw = np.concatenate([yaw, np.repeat(yaw[-1], const_len)])
+        if rotation_6d.shape[0] < self.len_traj_pred + 1:
+            const_len = self.len_traj_pred + 1 - rotation_6d.shape[0]
+            rotation_6d = np.concatenate(
+                [rotation_6d, np.repeat(rotation_6d[-1][None], const_len, axis=0)], axis=0
+            )
             positions = np.concatenate(
                 [positions, np.repeat(positions[-1][None], const_len, axis=0)], axis=0
             )
 
-        assert yaw.shape == (self.len_traj_pred + 1,), (
-            f"{yaw.shape} and {(self.len_traj_pred + 1,)} should be equal"
+        assert rotation_6d.shape == (self.len_traj_pred + 1, 6), (
+            f"{rotation_6d.shape} and {(self.len_traj_pred + 1, 6)} should be equal"
         )
-        assert positions.shape == (self.len_traj_pred + 1, 2), (
-            f"{positions.shape} and {(self.len_traj_pred + 1, 2)} should be equal"
+        assert positions.shape == (self.len_traj_pred + 1, 3), (
+            f"{positions.shape} and {(self.len_traj_pred + 1, 3)} should be equal"
         )
 
-        waypoints = to_local_coords(positions, positions[0], yaw[0])
-        goal_pos = to_local_coords(goal_pos, positions[0], yaw[0])
+        waypoints, relative_rotation_6d = to_local_coords(positions, rotation_6d, positions[0], rotation_6d[0])
 
-        assert waypoints.shape == (self.len_traj_pred + 1, 2), (
-            f"{waypoints.shape} and {(self.len_traj_pred + 1, 2)} should be equal"
+        assert waypoints.shape == (self.len_traj_pred + 1, 3), (
+            f"{waypoints.shape} and {(self.len_traj_pred + 1, 3)} should be equal"
+        )
+
+        assert relative_rotation_6d.shape == (self.len_traj_pred + 1, 6), (
+            f"{relative_rotation_6d.shape} and {(self.len_traj_pred + 1, 6)} should be equal"
         )
 
         if self.learn_angle:
-            yaw = yaw[1:] - yaw[0]
-            actions = np.concatenate([waypoints[1:], yaw[:, None]], axis=-1)
+            actions = np.concatenate([waypoints[1:], relative_rotation_6d[1:]], axis=-1)
         else:
             actions = waypoints[1:]
 
         if self.normalize:
-            actions[:, :2] /= (
-                self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
-            )
-            goal_pos /= (
-                self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
-            )
+            actions[:, :3] /= self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
 
         assert actions.shape == (self.len_traj_pred, self.num_action_params), (
             f"{actions.shape} and {(self.len_traj_pred, self.num_action_params)} should be equal"
         )
 
-        return actions, goal_pos
+        return actions
 
     def _get_trajectory(self, trajectory_name):
         if trajectory_name in self.trajectory_cache:
@@ -277,10 +263,7 @@ class ViNT_Dataset(Dataset):
         return len(self.index_to_data)
 
     def __getitem__(self, i: int) -> Tuple[torch.Tensor]:
-        f_curr, curr_time, max_goal_dist = self.index_to_data[i]
-        f_goal, goal_time, goal_is_negative = self._sample_goal(
-            f_curr, curr_time, max_goal_dist
-        )
+        f_curr, curr_time,_ = self.index_to_data[i]
 
         # Load images
         context = []
@@ -297,50 +280,26 @@ class ViNT_Dataset(Dataset):
         else:
             raise ValueError(f"Invalid context type {self.context_type}")
 
-        obs_image = torch.cat([self._load_image(f, t) for f, t in context])
-
-        # Load goal image
-        goal_image = self._load_image(f_goal, goal_time)
+        obs_rgb = torch.stack([self._load_image(f, t, data_type="rgb") for f, t in context], dim=0)
+        obs_depth = self._load_image(f_curr, curr_time, data_type="depth")
+        obs_semantic = self._load_image(f_curr, curr_time, data_type="semantic")
 
         # Load other trajectory data
         curr_traj_data = self._get_trajectory(f_curr)
         curr_traj_len = len(curr_traj_data["position"])
         assert curr_time < curr_traj_len, f"{curr_time} and {curr_traj_len}"
 
-        goal_traj_data = self._get_trajectory(f_goal)
-        goal_traj_len = len(goal_traj_data["position"])
-        assert goal_time < goal_traj_len, f"{goal_time} an {goal_traj_len}"
-
         # Compute actions
-        actions, goal_pos = self._compute_actions(curr_traj_data, curr_time, goal_time)
-
-        # Compute distances
-        if goal_is_negative:
-            distance = self.max_dist_cat
-        else:
-            distance = (goal_time - curr_time) // self.waypoint_spacing
-            assert (goal_time - curr_time) % self.waypoint_spacing == 0, (
-                f"{goal_time} and {curr_time} should be separated by an integer multiple of {self.waypoint_spacing}"
-            )
+        actions = self._compute_actions(curr_traj_data, curr_time)
 
         actions_torch = torch.as_tensor(
             actions.astype(dtype=np.float32), dtype=torch.float32
         )
-        if self.learn_angle:
-            actions_torch = calculate_sin_cos(actions_torch)
-
-        action_mask = (
-            (distance < self.max_action_distance)
-            and (distance > self.min_action_distance)
-            and (not goal_is_negative)
-        )
 
         return (
-            torch.as_tensor(obs_image, dtype=torch.float32),
-            torch.as_tensor(goal_image, dtype=torch.float32),
+            torch.as_tensor(obs_rgb, dtype=torch.float32),
+            torch.as_tensor(obs_depth, dtype=torch.float32),
+            torch.as_tensor(obs_semantic, dtype=torch.int64),
             actions_torch,
-            torch.as_tensor(distance, dtype=torch.int64),
-            torch.as_tensor(goal_pos.astype(dtype=np.float32), dtype=torch.float32),
             torch.as_tensor(self.dataset_index, dtype=torch.int64),
-            torch.as_tensor(action_mask, dtype=torch.float32),
         )

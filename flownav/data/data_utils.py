@@ -1,6 +1,6 @@
 import numpy as np
 import os
-from PIL import Image
+from PIL import Image, ImageOps
 from typing import Tuple
 
 import torch
@@ -16,12 +16,14 @@ IMAGE_ASPECT_RATIO = (
 
 
 
-def get_data_path(data_folder: str, f: str, time: int, data_type: str = "image"):
+def get_data_path(data_folder: str, f: str, time: int, data_type: str):
     data_ext = {
-        "image": ".jpg",
+        "rgb": ".jpg",
+        "depth": ".png",
+        "semantic": ".png",
         # add more data types here
     }
-    return os.path.join(data_folder, f, f"{str(time)}{data_ext[data_type]}")
+    return os.path.join(data_folder, f, data_type, f"{str(time)}{data_ext[data_type]}")
 
 
 def yaw_rotmat(yaw: float) -> np.ndarray:
@@ -35,29 +37,53 @@ def yaw_rotmat(yaw: float) -> np.ndarray:
 
 
 def to_local_coords(
-    positions: np.ndarray, curr_pos: np.ndarray, curr_yaw: float
-) -> np.ndarray:
+    positions: np.ndarray,
+    rotation_6d: np.ndarray,
+    curr_pos: np.ndarray,
+    curr_rotation_6d: np.ndarray,
+):
     """
     Convert positions to local coordinates
 
     Args:
         positions (np.ndarray): positions to convert
+        rotation_6d (np.ndarray): rotations of the positions (6D)
         curr_pos (np.ndarray): current position
-        curr_yaw (float): current yaw
+        curr_rotation_6d (np.ndarray): current rotation (6D)
     Returns:
-        np.ndarray: positions in local coordinates
+        np.ndarray: positions in local coordinates and relative rotations (6D)
     """
-    if isinstance(curr_yaw, np.ndarray):
-        curr_yaw = curr_yaw[0]
-    rotmat = yaw_rotmat(curr_yaw)
-    if positions.shape[-1] == 2:
-        rotmat = rotmat[:2, :2]
-    elif positions.shape[-1] == 3:
-        pass
-    else:
-        raise ValueError
+    x_axis = curr_rotation_6d[:3]
+    y_axis = curr_rotation_6d[3:]
+    z_axis = np.cross(x_axis, y_axis)
 
-    return (positions - curr_pos).dot(rotmat)
+    # get the rotation matrix from the 6D representation
+    rotmat = np.stack([x_axis, y_axis, z_axis], axis=1)
+
+    # the rotation matrix of all frames to be converted
+    x_axis = rotation_6d[:, :3]
+    y_axis = rotation_6d[:, 3:]
+    z_axis = np.cross(x_axis, y_axis)
+
+    rotations = np.stack([x_axis, y_axis, z_axis], axis=-1)  # (N, 3, 3)
+
+    # Translate to the current origin
+    # then convert the coordinate direction
+    waypoints = (positions - curr_pos).dot(rotmat)
+
+    # relative to the current frame's pose
+    relative_rotations = rotmat.T @ rotations
+
+    # convert to 6d presentation by taking the first two columns
+    relative_rotation_6d = np.concatenate(
+        [
+            relative_rotations[:, :, 0],
+            relative_rotations[:, :, 1],
+        ],
+        axis=-1,
+    )
+
+    return waypoints, relative_rotation_6d
 
 
 def calculate_deltas(waypoints: torch.Tensor) -> torch.Tensor:
@@ -109,28 +135,45 @@ def transform_images(
     return viz_img, transf_img
 
 
-def resize_and_aspect_crop(
-    img: Image.Image, image_resize_size: Tuple[int, int], aspect_ratio: float = IMAGE_ASPECT_RATIO
-):
-    w, h = img.size
-    if w > h:
-        img = TF.center_crop(img, (h, int(h * aspect_ratio)))  # crop to the right ratio
-    else:
-        img = TF.center_crop(img, (int(w / aspect_ratio), w))
-    img = img.resize(image_resize_size)
-    resize_img = TF.to_tensor(img)
-    return resize_img
+def resize_and_pad(img, image_resize_size, data_type="rgb"):
+    if data_type == "rgb":
+        img = img.convert("RGB")
+        method = Image.Resampling.LANCZOS
+    else:  # depth
+        img = img.convert("F")
+        method = Image.Resampling.NEAREST
+
+    # resize without changing aspect ratio
+    img = ImageOps.contain(img, tuple(image_resize_size), method=method)
+
+    # pad the remaining width and height
+    # keep the centering rule
+    dw = image_resize_size[0] - img.width
+    dh = image_resize_size[1] - img.height
+    img = TF.pad(img, [dw // 2, dh // 2, dw - dw // 2, dh - dh // 2], fill=0)
+
+    if data_type == "rgb":
+        return TF.to_tensor(img)
+
+    return TF.pil_to_tensor(img).float()
 
 
-def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int, int]) -> torch.Tensor:
+def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int, int], data_type: str) -> torch.Tensor:
     """
     Load an image from a path and transform it
     Args:
         path (str): path to the image
-        image_resize_size (Tuple[int, int]): size to resize the image to
+        image_resize_size (Tuple[int, int])
     Returns:
         torch.Tensor: resized image as tensor
     """
-    # return transform_images(Image.open(path), transform, image_resize_size, aspect_ratio)
-    return resize_and_aspect_crop(Image.open(path), image_resize_size)    
+    # semantic images are already resized and padded, don't need to do that again
+    with Image.open(path) as img:
+        if data_type == "semantic":
+            semantic = np.array(img, dtype=np.int64)
+            return torch.from_numpy(semantic)
+
+        return resize_and_pad(img, image_resize_size, data_type)
+ 
+
 

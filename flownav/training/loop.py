@@ -5,10 +5,10 @@ import click
 import torch
 import torch.nn as nn
 import wandb
-from diffusers.training_utils import EMAModel
 from torch.optim import Adam
 from torch.utils.data import DataLoader
 from torchvision import transforms
+from flownav.training.utils import EMAModel
 from flownav.training.evaluate import evaluate
 from flownav.training.train import train
 
