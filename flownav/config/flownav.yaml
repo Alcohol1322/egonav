@@ -51,7 +51,8 @@ semantic:
   backbone_path: "D:/navigation/checkpoints/pmt_dinov3_s_256/weights/dinov3_vits16_hf"
   pmt_path: "flownav/assets/pmt/pmt_s_ade_mapillary_8k.ckpt"
   batch_size: 1
-
+  num_semantic_classes: 133
+  
 # mask 
 goal_mask_prob: 0.5
 

@@ -19,7 +19,8 @@ class NoMaD(nn.Module):
             output = self.noise_pred_net(
                 sample=kwargs["sample"],
                 timestep=kwargs["timestep"],
-                global_cond=kwargs["global_cond"],
+                cond=kwargs["global_cond"],
+                # global_cond=kwargs["global_cond"],
             )
         else:
             raise NotImplementedError

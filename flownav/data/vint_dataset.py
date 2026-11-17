@@ -30,15 +30,12 @@ class ViNT_Dataset(Dataset):
         max_dist_cat: int,
         min_action_distance: int,
         max_action_distance: int,
-        negative_mining: bool,
         len_traj_pred: int,
         learn_angle: bool,
         context_size: int,
         context_type: str = "temporal",
         end_slack: int = 0,
-        goals_per_obs: int = 1,
         normalize: bool = True,
-        obs_type: str = "image",
     ):
         # Initialize dataset parameters
         self.data_folder = data_folder
@@ -61,9 +58,6 @@ class ViNT_Dataset(Dataset):
         )
         self.min_dist_cat = self.distance_categories[0]
         self.max_dist_cat = self.distance_categories[-1]
-        self.negative_mining = negative_mining
-        if self.negative_mining:
-            self.distance_categories.append(-1)
         self.len_traj_pred = len_traj_pred
         self.learn_angle = learn_angle
         self.min_action_distance = min_action_distance
@@ -76,9 +70,7 @@ class ViNT_Dataset(Dataset):
         }, "context_type must be one of temporal, randomized, randomized_temporal"
         self.context_type = context_type
         self.end_slack = end_slack
-        self.goals_per_obs = goals_per_obs
         self.normalize = normalize
-        self.obs_type = obs_type
 
         # load data/data_config.yaml
         with open(

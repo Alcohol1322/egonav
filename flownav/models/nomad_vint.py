@@ -153,8 +153,6 @@ class NoMaD_ViNT(nn.Module):
 
         with torch.no_grad():
             rgb = obs_rgb.reshape(B * T, C, H, W)
-            rgb = (rgb - self.rgb_encoder.pixel_mean) / self.rgb_encoder.pixel_std
-
             rope = backbone.rope_embeddings(rgb)
             rgb_encoding = backbone.patch_embed(rgb)
 

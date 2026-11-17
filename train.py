@@ -1,5 +1,6 @@
 import argparse
 import os
+from pathlib import Path
 import time
 
 import click
@@ -9,12 +10,12 @@ import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import wandb
 import yaml
-from diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D
+from diffusion_policy.model.diffusion.transformer_for_diffusion import TransformerForDiffusion
 from torch.optim import AdamW
 from torch.utils.data import ConcatDataset, DataLoader
 from torchvision import transforms
 from flownav.data.vint_dataset import ViNT_Dataset
-from flownav.models.nomad import DenseNetwork, NoMaD
+from flownav.models.nomad import NoMaD
 from flownav.models.nomad_vint import NoMaD_ViNT, replace_bn_with_gn
 from flownav.training.loop import main_loop
 from warmup_scheduler import GradualWarmupScheduler
@@ -72,15 +73,12 @@ def main(config: dict) -> None:
                     max_dist_cat=config["distance"]["max_dist_cat"],
                     min_action_distance=config["action"]["min_dist_cat"],
                     max_action_distance=config["action"]["max_dist_cat"],
-                    negative_mining=True,
                     len_traj_pred=config["len_traj_pred"],
                     learn_angle=config["learn_angle"],
                     context_size=config["context_size"],
                     context_type=config["context_type"],
                     end_slack=data_config["end_slack"],
-                    goals_per_obs=data_config["goals_per_obs"],
                     normalize=config["normalize"],
-                    goal_type=config["goal_type"],
                 )
                 if data_split_type == "train":
                     train_dataset.append(dataset)
@@ -125,25 +123,36 @@ def main(config: dict) -> None:
 
     # Create the model
     vision_encoder = NoMaD_ViNT(
-        obs_encoding_size=config["encoding_size"],
+        backbone_path=Path(config["semantic"]["backbone_path"]),
+        image_size=tuple(config["image_size"]),
         context_size=config["context_size"],
-        mha_num_attention_heads=config["mha_num_attention_heads"],
-        mha_num_attention_layers=config["mha_num_attention_layers"],
-        mha_ff_dim_factor=config["mha_ff_dim_factor"],
-        depth_cfg=config["depth"],
+        num_heads=config["mha_num_attention_heads"],
+        num_layers=config["mha_num_attention_layers"],
+        num_semantic_classes=config["semantic"]["num_semantic_classes"],
     )
     vision_encoder = replace_bn_with_gn(vision_encoder)
-    noise_pred_net = ConditionalUnet1D(
-        input_dim=2,
-        global_cond_dim=config["encoding_size"],
-        down_dims=config["down_dims"],
-        cond_predict_scale=config["cond_predict_scale"],
+    #noise_pred_net = ConditionalUnet1D(
+    #    input_dim=2,
+    #    global_cond_dim=config["encoding_size"],
+    #    down_dims=config["down_dims"],
+    #    cond_predict_scale=config["cond_predict_scale"],
+    #)
+    noise_pred_net = TransformerForDiffusion(
+        input_dim=9,
+        output_dim=9,
+        horizon=config["len_traj_pred"],
+        n_obs_steps=(config["context_size"] + 1) * 16,
+        cond_dim=384,
+        n_layer=8,
+        n_head=8,
+        n_emb=384,
+        causal_attn=False,
+        time_as_cond=True,
+        n_cond_layers=0,
     )
-    dist_pred_network = DenseNetwork(embedding_dim=config["encoding_size"])
     model = NoMaD(
         vision_encoder=vision_encoder,
         noise_pred_net=noise_pred_net,
-        dist_pred_net=dist_pred_network,
     )
     lr = float(config["lr"])
     config["optimizer"] = config["optimizer"].lower()
@@ -191,25 +200,6 @@ def main(config: dict) -> None:
         if scheduler is not None and "scheduler" in latest_checkpoint:
             scheduler.load_state_dict(latest_checkpoint["scheduler"].state_dict())
 
-    # Load Depth-Anything pre-trained weights
-    checkpoint = torch.load(
-        config["depth"]["weights_path"],
-        map_location=device,
-    )
-    saved_state_dict = (
-        checkpoint["state_dict"] if "state_dict" in checkpoint else checkpoint
-    )
-    updated_state_dict = {
-        k.replace("pretrained.", ""): v
-        for k, v in saved_state_dict.items()
-        if "pretrained" in k
-    }
-    new_state_dict = {
-        k: v
-        for k, v in updated_state_dict.items()
-        if k in model.vision_encoder.depth_encoder.state_dict()
-    }
-    model.vision_encoder.depth_encoder.load_state_dict(new_state_dict, strict=False)
 
     # Multi-GPU setup
     if len(config["gpu_ids"]) > 1:
@@ -256,7 +246,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config",
         "-c",
-        default="config/flownav.yaml",
+        default="flownav/config/flownav.yaml",
         type=str,
         help="Path to the config file",
     )
