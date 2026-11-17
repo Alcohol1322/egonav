@@ -61,7 +61,7 @@ class NoMaD_ViNT(nn.Module):
         if depth_encoder.split("-")[0] == "efficientnet":
             self.depth_encoder = EfficientNet.from_name(
                 depth_encoder,
-                in_channels=1,
+                in_channels=3,
                 image_size=(height, width),
             )
             self.depth_encoder = replace_bn_with_gn(self.depth_encoder)
@@ -144,7 +144,7 @@ class NoMaD_ViNT(nn.Module):
     ) -> torch.Tensor:
         """
         obs_rgb:      [B, T, 3, H, W]
-        obs_depth:    [B, 1, H, W]
+        obs_depth:    [B, 3, H, W]
         obs_semantic: [B, H, W]
         """
         device = obs_rgb.device

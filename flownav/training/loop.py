@@ -21,6 +21,7 @@ def main_loop(
     train_loader: DataLoader,
     test_dataloaders: Dict[str, DataLoader],
     transform: transforms,
+    depth_transform: transforms,
     goal_mask_prob: float,
     epochs: int,
     device: torch.device,

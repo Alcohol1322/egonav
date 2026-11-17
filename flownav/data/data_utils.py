@@ -154,8 +154,25 @@ def resize_and_pad(img, image_resize_size, data_type="rgb"):
 
     if data_type == "rgb":
         return TF.to_tensor(img)
-
-    return TF.pil_to_tensor(img).float()
+    elif data_type == "depth":
+        depth = TF.pil_to_tensor(img).float() / 1000.0
+        depth = torch.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 100.0)
+        log_depth = torch.log1p(depth)
+        # channel 1
+        far_depth = log_depth / np.log(101.0)
+        # channel 2
+        mid_depth = (log_depth / np.log(10.0)).clamp(0.0, 1.0)
+        # channel 3 :(L-Lmin)/(Lmax-Lmin)
+        min_log = log_depth.min()
+        max_log = log_depth.max()
+        relative_depth = (
+            (log_depth - min_log)
+            / (max_log - min_log).clamp_min(1e-6)
+        )
+        if len(depth.shape) == 3:
+            return torch.cat([far_depth, mid_depth, relative_depth], dim=0)
+        else:
+            raise ValueError(f"Depth image has unexpected shape: {depth.shape}")
 
 
 def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int, int], data_type: str) -> torch.Tensor:

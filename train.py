@@ -56,6 +56,12 @@ def main(config: dict) -> None:
         ]
     )
 
+    depth_transform =  transforms.Compose(
+        [
+            transforms.Normalize(mean=[0.248880, 0.495620, 0.492858], std=[0.139357, 0.271314, 0.297177]),
+        ]
+    )
+
     # Load the data
     train_dataset = []
     test_dataloaders = {}
@@ -215,6 +221,7 @@ def main(config: dict) -> None:
         train_loader=train_loader,
         test_dataloaders=test_dataloaders,
         transform=transform,
+        depth_transform=depth_transform,
         goal_mask_prob=config["goal_mask_prob"],
         epochs=config["epochs"],
         device=device,
