@@ -2,10 +2,10 @@
 # global params for diffusion model
 # normalized min and max
 action_stats:
-  min: [-2.5, -4] # [min_dx, min_dy]
-  max: [5, 4] # [max_dx, max_dy]
+  # [dx, dy, dz, r11, r21, r31, r12, r22, r32]
+  min: [-2.5, -4, -1, -1, -1, -1, -1, -1, -1]
+  max: [5, 4, 1, 1, 1, 1, 1, 1, 1]
 
-# data specific params
 recon:
   metric_waypoint_spacing: 0.25 
 

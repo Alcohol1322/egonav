@@ -8,17 +8,18 @@ from torch.optim import Adam
 from torch.utils.data import DataLoader
 from torchcfm.conditional_flow_matching import ConditionalFlowMatcher
 from torchvision import transforms
-from flownav.data.data_utils import VISUALIZATION_IMAGE_SIZE
 from flownav.training.logger import Logger
 from flownav.training.utils import (
+    EMAModel,
+    get_delta,
+    normalize_data,
     ACTION_STATS,
-    action_reduce,
     compute_losses,
     get_delta,
     normalize_data,
     visualize_action_distribution,
+    to_numpy,
     from_numpy,
-    EMAModel,
 )
 
 
@@ -28,49 +29,50 @@ def train(
     optimizer: Adam,
     dataloader: DataLoader,
     transform: transforms,
+    depth_transform: transforms,
     device: torch.device,
-    goal_mask_prob: float,
     project_folder: str,
     epoch: int,
-    alpha: float = 1e-4,
     print_log_freq: int = 100,
     wandb_log_freq: int = 10,
     image_log_freq: int = 1000,
     num_images_log: int = 8,
     use_wandb: bool = True,
 ):
-    goal_mask_prob = torch.clip(torch.tensor(goal_mask_prob), 0, 1)
     model.train()
+    base_model = model.module if isinstance(model, nn.DataParallel) else model
+    base_model.vision_encoder.rgb_encoder.eval()
     num_batches = len(dataloader)
 
-    uc_action_loss_logger = Logger(
-        "uc_action_loss", "train", window_size=print_log_freq
+
+    xy_mse_logger = Logger(
+        "xy_mse", "train", window_size=print_log_freq
     )
-    uc_action_waypts_cos_sim_logger = Logger(
-        "uc_action_waypts_cos_sim", "train", window_size=print_log_freq
+    xyz_mse_logger = Logger(
+        "xyz_mse", "train", window_size=print_log_freq
     )
-    uc_multi_action_waypts_cos_sim_logger = Logger(
-        "uc_multi_action_waypts_cos_sim", "train", window_size=print_log_freq
+    rotation_error_deg_logger = Logger(
+        "rotation_error", "train", window_size=print_log_freq
     )
-    gc_dist_loss_logger = Logger("gc_dist_loss", "train", window_size=print_log_freq)
-    gc_action_loss_logger = Logger(
-        "gc_action_loss", "train", window_size=print_log_freq
+    yaw_error_deg_logger = Logger(
+        "yaw_error", "train", window_size=print_log_freq
     )
-    gc_action_waypts_cos_sim_logger = Logger(
-        "gc_action_waypts_cos_sim", "train", window_size=print_log_freq
+    waypoints_cos_sim_logger = Logger(
+        "waypoints_cos_sim", "train", window_size=print_log_freq
     )
-    gc_multi_action_waypts_cos_sim_logger = Logger(
-        "gc_multi_action_waypts_cos_sim", "train", window_size=print_log_freq
+    trajectory_cos_sim_logger = Logger(
+        "trajectory_cos_sim", "train", window_size=print_log_freq
     )
+
     loggers = {
-        "uc_action_loss": uc_action_loss_logger,
-        "uc_action_waypts_cos_sim": uc_action_waypts_cos_sim_logger,
-        "uc_multi_action_waypts_cos_sim": uc_multi_action_waypts_cos_sim_logger,
-        "gc_dist_loss": gc_dist_loss_logger,
-        "gc_action_loss": gc_action_loss_logger,
-        "gc_action_waypts_cos_sim": gc_action_waypts_cos_sim_logger,
-        "gc_multi_action_waypts_cos_sim": gc_multi_action_waypts_cos_sim_logger,
+        "xy_mse": xy_mse_logger,
+        "xyz_mse": xyz_mse_logger,
+        "rotation_error": rotation_error_deg_logger,
+        "yaw_error": yaw_error_deg_logger,
+        "waypoints_cos_sim": waypoints_cos_sim_logger,
+        "trajectory_cos_sim": trajectory_cos_sim_logger,
     }
+
     with tqdm.tqdm(
         dataloader,
         desc=f"Train epoch {epoch}",
@@ -79,58 +81,29 @@ def train(
         colour="magenta",
     ) as tepoch:
         for i, data in enumerate(tepoch):
-            (
-                obs_image,
-                goal_image,
-                actions,
-                distance,
-                goal_pos,
-                _,
-                action_mask,
-            ) = data
+            obs_rgb, obs_depth, obs_semantic, actions, dataset_index = data
 
-            # Split the observation image into RGB channels
-            obs_images = torch.split(obs_image, 3, dim=1)
-            batch_viz_obs_images = TF.resize(
-                obs_images[-1], VISUALIZATION_IMAGE_SIZE[::-1]
+            # get the last obs rgb for visualization
+            batch_viz_obs_rgb = obs_rgb[:, -1]
+            batch_viz_obs_depth = obs_depth
+            batch_viz_obs_semantic = obs_semantic
+
+            batch_obs_rgb = transform(obs_rgb).to(device)
+            batch_obs_depth = depth_transform(obs_depth).to(device)
+            batch_obs_semantic = obs_semantic.to(device)
+
+            actions = actions.to(device)
+
+            obs_cond = model(
+                "vision_encoder",
+                obs_rgb=batch_obs_rgb,
+                obs_depth=batch_obs_depth,
+                obs_semantic=batch_obs_semantic,
             )
-            batch_viz_goal_images = TF.resize(
-                goal_image, VISUALIZATION_IMAGE_SIZE[::-1]
-            )
-            batch_obs_images = [transform(obs) for obs in obs_images]
-            batch_obs_images = torch.cat(batch_obs_images, dim=1).to(device)
-            batch_goal_images = transform(goal_image).to(device)
-
-            # Get action mask
-            action_mask = action_mask.to(device)
-
-            # Get naction and normalize it
-            deltas = get_delta(actions)
+       
+            deltas = get_delta(to_numpy(actions))
             ndeltas = normalize_data(deltas, ACTION_STATS)
             naction = from_numpy(ndeltas).to(device)
-
-            # Get batch size
-            B = actions.shape[0]
-
-            # Generate random goal mask
-            goal_mask = (torch.rand((B,)) < goal_mask_prob).long().to(device)
-            obsgoal_cond = model(
-                "vision_encoder",
-                obs_img=batch_obs_images,
-                goal_img=batch_goal_images,
-                input_goal_mask=goal_mask,
-            )
-
-            # Get distance label
-            distance = distance.float().to(device)
-
-            # Predict distance
-            dist_pred = model("dist_pred_net", obsgoal_cond=obsgoal_cond)
-            dist_loss = nn.functional.mse_loss(dist_pred.squeeze(-1), distance)
-            dist_loss = (dist_loss * (1 - goal_mask.float())).mean() / (
-                1e-2 + (1 - goal_mask.float()).mean()
-            )
-
             # Sample noise to add to actions
             noise = torch.randn(naction.shape, device=device)
 
@@ -138,14 +111,13 @@ def train(
             FM = ConditionalFlowMatcher(sigma=0.0)
             t, xt, ut = FM.sample_location_and_conditional_flow(x0=noise, x1=naction)
             vt = model(
-                "noise_pred_net", sample=xt, timestep=t, global_cond=obsgoal_cond
+                "noise_pred_net", sample=xt, timestep=t, global_cond=obs_cond
             )
 
-            # L2 loss
-            flow_loss = action_reduce(F.mse_loss(vt, ut, reduction="none"), action_mask)
+            # flow loss
+            flow_loss = F.mse_loss(vt, ut)
+            loss = flow_loss
 
-            # Total loss
-            loss = alpha * dist_loss + (1 - alpha) * flow_loss
 
             # Optimize
             optimizer.zero_grad()
@@ -160,18 +132,16 @@ def train(
             tepoch.set_postfix(loss=loss_cpu)
             if use_wandb:
                 wandb.log({"total_loss": loss_cpu})
-                wandb.log({"dist_loss": dist_loss.item()})
                 wandb.log({"flow_loss": flow_loss.item()})
 
             if i % print_log_freq == 0:
                 losses = compute_losses(
                     ema_model=ema_model.averaged_model,
-                    batch_obs_images=batch_obs_images,
-                    batch_goal_images=batch_goal_images,
-                    batch_dist_label=distance.to(device),
+                    batch_obs_rgb=batch_obs_rgb,
+                    batch_obs_depth=batch_obs_depth,
+                    batch_obs_semantic=batch_obs_semantic,
                     batch_action_label=actions.to(device),
                     device=device,
-                    action_mask=action_mask.to(device),
                     use_wandb=use_wandb,
                 )
 
@@ -194,18 +164,18 @@ def train(
             if image_log_freq != 0 and i % image_log_freq == 0:
                 visualize_action_distribution(
                     ema_model=ema_model.averaged_model,
-                    batch_obs_images=batch_obs_images,
-                    batch_goal_images=batch_goal_images,
-                    batch_viz_obs_images=batch_viz_obs_images,
-                    batch_viz_goal_images=batch_viz_goal_images,
+                    batch_obs_rgb=batch_obs_rgb,
+                    batch_obs_depth=batch_obs_depth,
+                    batch_obs_semantic=batch_obs_semantic,
+                    batch_viz_obs_rgb=batch_viz_obs_rgb,
+                    batch_viz_obs_depth=batch_viz_obs_depth,
+                    batch_viz_obs_semantic=batch_viz_obs_semantic,
                     batch_action_label=actions,
-                    batch_distance_labels=distance,
-                    batch_goal_pos=goal_pos,
                     device=device,
                     eval_type="train",
                     project_folder=project_folder,
                     epoch=epoch,
                     num_images_log=num_images_log,
-                    num_samples=4,
+                    num_samples=16,
                     use_wandb=use_wandb,
                 )

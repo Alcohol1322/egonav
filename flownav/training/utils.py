@@ -135,90 +135,110 @@ def action_reduce(
     return (unreduced_loss * action_mask).mean() / (action_mask.mean() + 1e-2)
 
 
+
+def rotation_6d_to_matrix(rotation_6d: torch.Tensor) -> torch.Tensor:
+    x_axis = F.normalize(rotation_6d[..., :3], dim=-1)
+
+    y_axis = rotation_6d[..., 3:]
+    y_axis = y_axis - (x_axis * y_axis).sum(dim=-1, keepdim=True) * x_axis
+    y_axis = F.normalize(y_axis, dim=-1)
+
+    z_axis = torch.cross(x_axis, y_axis, dim=-1)
+    return torch.stack([x_axis, y_axis, z_axis], dim=-1)
+
+
+@torch.no_grad()
 def compute_losses(
-    ema_model: EMAModel,
-    batch_obs_images: torch.Tensor,
-    batch_goal_images: torch.Tensor,
-    batch_dist_label: torch.Tensor,
+    ema_model: nn.Module,
+    batch_obs_rgb: torch.Tensor,
+    batch_obs_depth: torch.Tensor,
+    batch_obs_semantic: torch.Tensor,
     batch_action_label: torch.Tensor,
     device: torch.device,
-    action_mask: torch.Tensor,
     use_wandb: bool,
 ) -> dict[str, torch.Tensor]:
-    # Get pred horizon and action dimension
     pred_horizon = batch_action_label.shape[1]
     action_dim = batch_action_label.shape[2]
 
-    # Get model output
     model_output_dict = model_output(
         model=ema_model,
-        batch_obs_images=batch_obs_images,
-        batch_goal_images=batch_goal_images,
+        batch_obs_rgb=batch_obs_rgb,
+        batch_obs_depth=batch_obs_depth,
+        batch_obs_semantic=batch_obs_semantic,
         pred_horizon=pred_horizon,
         action_dim=action_dim,
         num_samples=1,
         device=device,
         use_wandb=use_wandb,
     )
-    uc_actions = model_output_dict["uc_actions"]
-    gc_actions = model_output_dict["gc_actions"]
-    gc_distance = model_output_dict["gc_distance"]
 
-    # Compute losses
-    gc_dist_loss = F.mse_loss(gc_distance, batch_dist_label.unsqueeze(-1))
+    # [B, T, 9]：XYZ + rotation_6d
+    pred_actions = model_output_dict["actions"].float()
+    true_actions = batch_action_label.to(device=device, dtype=torch.float32)
 
-    # Mask out invalid inputs (for negatives, or when the distance between obs and goal is large)
-    assert uc_actions.shape == batch_action_label.shape, (
-        f"{uc_actions.shape} != {batch_action_label.shape}"
-    )
-    assert gc_actions.shape == batch_action_label.shape, (
-        f"{gc_actions.shape} != {batch_action_label.shape}"
+    assert pred_actions.shape == true_actions.shape, (
+        f"{pred_actions.shape} != {true_actions.shape}"
     )
 
-    # Compute action losses
-    uc_action_loss = action_reduce(
-        F.mse_loss(uc_actions, batch_action_label, reduction="none"), action_mask
-    )
-    gc_action_loss = action_reduce(
-        F.mse_loss(gc_actions, batch_action_label, reduction="none"), action_mask
+    # 1. XY position MSE
+    xy_mse = F.mse_loss(
+        pred_actions[..., :2],
+        true_actions[..., :2],
     )
 
-    uc_action_waypts_cos_similairity = action_reduce(
-        F.cosine_similarity(uc_actions[:, :, :2], batch_action_label[:, :, :2], dim=-1),
-        action_mask,
-    )
-    uc_multi_action_waypts_cos_sim = action_reduce(
-        F.cosine_similarity(
-            torch.flatten(uc_actions[:, :, :2], start_dim=1),
-            torch.flatten(batch_action_label[:, :, :2], start_dim=1),
-            dim=-1,
-        ),
-        action_mask,
-    )
-    gc_action_waypts_cos_similairity = action_reduce(
-        F.cosine_similarity(gc_actions[:, :, :2], batch_action_label[:, :, :2], dim=-1),
-        action_mask,
-    )
-    gc_multi_action_waypts_cos_sim = action_reduce(
-        F.cosine_similarity(
-            torch.flatten(gc_actions[:, :, :2], start_dim=1),
-            torch.flatten(batch_action_label[:, :, :2], start_dim=1),
-            dim=-1,
-        ),
-        action_mask,
+    # 2. XYZ position MSE
+    xyz_mse = F.mse_loss(
+        pred_actions[..., :3],
+        true_actions[..., :3],
     )
 
-    results = {
-        "uc_action_loss": uc_action_loss,
-        "uc_action_waypts_cos_sim": uc_action_waypts_cos_similairity,
-        "uc_multi_action_waypts_cos_sim": uc_multi_action_waypts_cos_sim,
-        "gc_dist_loss": gc_dist_loss,
-        "gc_action_loss": gc_action_loss,
-        "gc_action_waypts_cos_sim": gc_action_waypts_cos_similairity,
-        "gc_multi_action_waypts_cos_sim": gc_multi_action_waypts_cos_sim,
+    # 6d rotation transforms to rotation matrix
+    pred_rotations = rotation_6d_to_matrix(pred_actions[..., 3:])
+    true_rotations = rotation_6d_to_matrix(true_actions[..., 3:])
+
+    # 3. error between predicted and true rotation matrices, in degrees
+    relative_rotations = pred_rotations.transpose(-1, -2) @ true_rotations
+    traces = relative_rotations.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+    cos_angles = ((traces - 1.0) / 2.0).clamp(-1.0, 1.0)
+    rotation_error = torch.rad2deg(torch.acos(cos_angles)).mean()
+
+    # 4. Yaw error
+    pred_yaw = torch.atan2(
+        pred_rotations[..., 1, 0],
+        pred_rotations[..., 0, 0],
+    )
+    true_yaw = torch.atan2(
+        true_rotations[..., 1, 0],
+        true_rotations[..., 0, 0],
+    )
+
+    # use the shortest angle difference
+    # e.g., the error between 179° and -179° is 2°
+    yaw_diff = pred_yaw - true_yaw
+    yaw_diff = torch.atan2(torch.sin(yaw_diff), torch.cos(yaw_diff))
+    yaw_error = torch.rad2deg(yaw_diff.abs()).mean()
+
+    # 5. cosine similarity: only use XY position for cosine similarity
+    pred_xy = pred_actions[..., :2]
+    true_xy = true_actions[..., :2]
+
+    waypoints_cos_sim = F.cosine_similarity(pred_xy, true_xy, dim=-1).mean()
+
+    # 6. cosine similarity: flatten the trajectory and compute cosine similarity
+    trajectory_cos_sim = F.cosine_similarity(
+        pred_xy.flatten(start_dim=1),
+        true_xy.flatten(start_dim=1),
+        dim=-1,
+    ).mean()
+
+    return {
+        "xy_mse": xy_mse,
+        "xyz_mse": xyz_mse,
+        "rotation_error": rotation_error,
+        "yaw_error": yaw_error,
+        "waypoints_cos_sim": waypoints_cos_sim,
+        "trajectory_cos_sim": trajectory_cos_sim,
     }
-
-    return results
 
 
 def normalize_data(data: np.ndarray, stats: dict) -> np.ndarray:
@@ -234,51 +254,112 @@ def unnormalize_data(ndata, stats) -> np.ndarray:
 
 
 def get_delta(actions: np.ndarray) -> np.ndarray:
-    ex_actions = np.concatenate(
-        [np.zeros((actions.shape[0], 1, actions.shape[-1])), actions], axis=1
+    origin = np.zeros(
+        (actions.shape[0], 1, actions.shape[-1]),
+        dtype=actions.dtype,
     )
-    delta = ex_actions[:, 1:] - ex_actions[:, :-1]
+    origin[..., 3:] = [1, 0, 0, 0, 1, 0]
+
+    ex_actions = np.concatenate([origin, actions], axis=1)
+
+    # XYZ
+    delta_positions = ex_actions[:, 1:, :3] - ex_actions[:, :-1, :3]
+
+    # translate 6d representation to rotation matrix
+    x_axis = ex_actions[..., 3:6]
+    y_axis = ex_actions[..., 6:9]
+    z_axis = np.cross(x_axis, y_axis)
+    rotations = np.stack([x_axis, y_axis, z_axis], axis=-1)
+
+    delta_rotations = (
+        np.swapaxes(rotations[:, :-1], -1, -2) @ rotations[:, 1:]
+    )
+
+    # convert to 6d presentation by taking the first two columns
+    delta_rotation_6d = np.concatenate(
+        [
+            delta_rotations[..., :, 0],
+            delta_rotations[..., :, 1],
+        ],
+        axis=-1,
+    )
+
+    delta = np.concatenate(
+        [delta_positions, delta_rotation_6d],
+        axis=-1,
+    )
     return delta
 
 
+
 def get_action(ndeltas, action_stats=ACTION_STATS) -> torch.Tensor:
+    """Reconstruct waypoint positions and orientations from normalized increments."""
     device = ndeltas.device
-    ndeltas = ndeltas.reshape(ndeltas.shape[0], -1, 2)
+
+    ndeltas = ndeltas.reshape(ndeltas.shape[0], -1, 9)
     ndeltas = to_numpy(ndeltas)
-    ndeltas = unnormalize_data(ndeltas, action_stats)
-    actions = np.cumsum(ndeltas, axis=1)
+    deltas = unnormalize_data(ndeltas, action_stats)
+
+    actions = np.empty_like(deltas)
+
+    # Accumulate translation increments.
+    actions[..., :3] = np.cumsum(deltas[..., :3], axis=1)
+
+    # Orthonormalize the predicted 6D rotation representation.
+    x_axis = deltas[..., 3:6]
+    y_axis = deltas[..., 6:9]
+
+    x_axis = x_axis / np.maximum(
+        np.linalg.norm(x_axis, axis=-1, keepdims=True), 1e-8
+    )
+    y_axis = y_axis - (
+        np.sum(x_axis * y_axis, axis=-1, keepdims=True) * x_axis
+    )
+    y_axis = y_axis / np.maximum(
+        np.linalg.norm(y_axis, axis=-1, keepdims=True), 1e-8
+    )
+
+    # Construct relative rotation matrices using the axes as columns.
+    z_axis = np.cross(x_axis, y_axis)
+    delta_rotations = np.stack([x_axis, y_axis, z_axis], axis=-1)
+
+    # The current observation frame has identity rotation in its own coordinates.
+    rotation = np.tile(
+        np.eye(3, dtype=deltas.dtype),
+        (deltas.shape[0], 1, 1),
+    )
+
+    # Compose successive rotations to recover orientations in the current frame.
+    for i in range(deltas.shape[1]):
+        rotation = rotation @ delta_rotations[:, i]
+
+        # Store the first two columns as the 6D rotation representation.
+        actions[:, i, 3:] = np.concatenate(
+            [rotation[:, :, 0], rotation[:, :, 1]],
+            axis=-1,
+        )
+
     return from_numpy(actions).to(device)
 
 
 def model_output(
     model: nn.Module,
-    batch_obs_images: torch.Tensor,
-    batch_goal_images: torch.Tensor,
+    batch_obs_rgb: torch.Tensor,
+    batch_obs_depth: torch.Tensor,
+    batch_obs_semantic: torch.Tensor,
     pred_horizon: int,
     action_dim: int,
     num_samples: int,
     device: torch.device,
     use_wandb: bool,
 ) -> dict[str, torch.Tensor]:
-    # Exploration
-    goal_mask = torch.ones((batch_goal_images.shape[0],)).long().to(device)
     obs_cond = model(
         "vision_encoder",
-        obs_img=batch_obs_images,
-        goal_img=batch_goal_images,
-        input_goal_mask=goal_mask,
+        obs_rgb=batch_obs_rgb,
+        obs_depth=batch_obs_depth,
+        obs_semantic=batch_obs_semantic,
     )
     obs_cond = obs_cond.repeat_interleave(num_samples, dim=0)
-
-    # Navigation
-    no_mask = torch.zeros((batch_goal_images.shape[0],)).long().to(device)
-    obsgoal_cond = model(
-        "vision_encoder",
-        obs_img=batch_obs_images,
-        goal_img=batch_goal_images,
-        input_goal_mask=no_mask,
-    )
-    obsgoal_cond = obsgoal_cond.repeat_interleave(num_samples, dim=0)
 
     with torch.no_grad():
         start_time = time.time()
@@ -295,52 +376,35 @@ def model_output(
             rtol=1e-4,
             method="euler",
         )
-        uc_actions = get_action(traj[-1], ACTION_STATS)
+        actions = get_action(traj[-1], ACTION_STATS)
         proc_time = time.time() - start_time
         mean_proc_time = proc_time / output.shape[0]
         if use_wandb:
             wandb.log({"Mean Processing Time UC": mean_proc_time})
             wandb.log({"Processing Time UC": proc_time})
 
-        # Navigation
-        output = torch.randn((len(obs_cond), pred_horizon, action_dim), device=device)
-        traj = torchdiffeq.odeint(
-            lambda t, x: model.forward(
-                "noise_pred_net", sample=x, timestep=t, global_cond=obsgoal_cond
-            ),
-            output,
-            torch.linspace(0, 1, 10, device=device),
-            atol=1e-4,
-            rtol=1e-4,
-            method="euler",
-        )
-        gc_actions = get_action(traj[-1], ACTION_STATS)
-        proc_time = time.time() - start_time
-        mean_proc_time = proc_time / output.shape[0]
-        if use_wandb:
-            wandb.log({"Mean Processing Time GC": mean_proc_time})
-            wandb.log({"Processing Time GC": proc_time})
-
-    # Predict distance
-    obsgoal_cond = obsgoal_cond.flatten(start_dim=1)
-    gc_distance = model("dist_pred_net", obsgoal_cond=obsgoal_cond)
-
     return {
-        "uc_actions": uc_actions,
-        "gc_actions": gc_actions,
-        "gc_distance": gc_distance,
+        "actions": actions,
     }
 
+import colorsys
 
+from matplotlib.colors import ListedColormap, Normalize
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+
+from flownav.data.generate_videos import CLASS_NAMES, colorize_depth
+
+@torch.no_grad()
 def visualize_action_distribution(
     ema_model: nn.Module,
-    batch_obs_images: torch.Tensor,
-    batch_goal_images: torch.Tensor,
-    batch_viz_obs_images: torch.Tensor,
-    batch_viz_goal_images: torch.Tensor,
+    batch_obs_rgb: torch.Tensor,
+    batch_obs_depth: torch.Tensor,
+    batch_obs_semantic: torch.Tensor,
+    batch_viz_obs_rgb: torch.Tensor,
+    batch_viz_obs_depth: torch.Tensor,
+    batch_viz_obs_semantic: torch.Tensor,
     batch_action_label: torch.Tensor,
-    batch_distance_labels: torch.Tensor,
-    batch_goal_pos: torch.Tensor,
     device: torch.device,
     eval_type: str,
     project_folder: str,
@@ -348,8 +412,9 @@ def visualize_action_distribution(
     num_images_log: int,
     num_samples: int = 30,
     use_wandb: bool = True,
+    depth_max: float = 10.0,
 ) -> None:
-    # Create visualization directory
+    # Create visualization directory.
     visualize_path = os.path.join(
         project_folder,
         "visualize",
@@ -360,115 +425,170 @@ def visualize_action_distribution(
     if not os.path.isdir(visualize_path):
         os.makedirs(visualize_path)
 
-    # Select visualization samples
-    max_batch_size = batch_obs_images.shape[0]
-    num_images_log = min(
-        num_images_log,
-        batch_obs_images.shape[0],
-        batch_goal_images.shape[0],
-        batch_action_label.shape[0],
-        batch_goal_pos.shape[0],
-    )
-    batch_obs_images = batch_obs_images[:num_images_log]
-    batch_goal_images = batch_goal_images[:num_images_log]
+    # Select visualization samples.
+    max_batch_size = batch_obs_rgb.shape[0]
+    num_images_log = min(num_images_log, max_batch_size)
+    batch_obs_rgb = batch_obs_rgb[:num_images_log]
+    batch_obs_depth = batch_obs_depth[:num_images_log]
+    batch_obs_semantic = batch_obs_semantic[:num_images_log]
     batch_action_label = batch_action_label[:num_images_log]
-    batch_goal_pos = batch_goal_pos[:num_images_log]
 
-    # Prepare Weights and Biases logging
     wandb_list = []
     pred_horizon = batch_action_label.shape[1]
     action_dim = batch_action_label.shape[2]
 
-    # Split into batches
-    batch_obs_images_list = torch.split(batch_obs_images, max_batch_size, dim=0)
-    batch_goal_images_list = torch.split(batch_goal_images, max_batch_size, dim=0)
-    uc_actions_list = []
-    gc_actions_list = []
-    gc_distances_list = []
+    # Split into batches.
+    batch_obs_rgb_list = torch.split(batch_obs_rgb, max_batch_size, dim=0)
+    batch_obs_depth_list = torch.split(batch_obs_depth, max_batch_size, dim=0)
+    batch_obs_semantic_list = torch.split(
+        batch_obs_semantic, max_batch_size, dim=0
+    )
+    actions_list = []
 
-    # Run
-    for obs, goal in zip(batch_obs_images_list, batch_goal_images_list):
+    # Generate trajectories.
+    for obs_rgb, obs_depth, obs_semantic in zip(
+        batch_obs_rgb_list,
+        batch_obs_depth_list,
+        batch_obs_semantic_list,
+    ):
         model_output_dict = model_output(
             model=ema_model,
-            batch_obs_images=obs,
-            batch_goal_images=goal,
+            batch_obs_rgb=obs_rgb,
+            batch_obs_depth=obs_depth,
+            batch_obs_semantic=obs_semantic,
             pred_horizon=pred_horizon,
             action_dim=action_dim,
             num_samples=num_samples,
             device=device,
             use_wandb=use_wandb,
         )
-        uc_actions_list.append(to_numpy(model_output_dict["uc_actions"]))
-        gc_actions_list.append(to_numpy(model_output_dict["gc_actions"]))
-        gc_distances_list.append(to_numpy(model_output_dict["gc_distance"]))
+        actions_list.append(to_numpy(model_output_dict["actions"]))
 
-    # Concatenate
-    uc_actions_list = np.concatenate(uc_actions_list, axis=0)
-    gc_actions_list = np.concatenate(gc_actions_list, axis=0)
-    gc_distances_list = np.concatenate(gc_distances_list, axis=0)
+    # Group generated trajectories by observation.
+    actions_list = np.concatenate(actions_list, axis=0)
+    actions_list = np.split(actions_list, num_images_log, axis=0)
 
-    # Split into actions per observation
-    uc_actions_list = np.split(uc_actions_list, num_images_log, axis=0)
-    gc_actions_list = np.split(gc_actions_list, num_images_log, axis=0)
-    gc_distances_list = np.split(gc_distances_list, num_images_log, axis=0)
-    gc_distances_avg = [np.mean(dist) for dist in gc_distances_list]
-    gc_distances_std = [np.std(dist) for dist in gc_distances_list]
-    np_distance_labels = to_numpy(batch_distance_labels)
+    # Use the semantic palette from generate_videos.
+    palette = np.zeros((256, 3), dtype=np.uint8)
+    for label in range(1, len(CLASS_NAMES)):
+        color = colorsys.hsv_to_rgb(
+            ((label - 1) * 0.61803398875) % 1, 0.7, 1.0
+        )
+        palette[label] = [round(channel * 255) for channel in color]
 
-    # Plot
+    # Build the depth colorbar using the same mapping as the depth image.
+    depth_values = np.linspace(0, depth_max, 256)[None, :]
+    depth_colors = colorize_depth(depth_values, depth_max)[0] / 255.0
+    depth_colormap = ListedColormap(depth_colors)
+
+    # Plot.
     for i in range(num_images_log):
-        fig, ax = plt.subplots(1, 3)
-        uc_actions = uc_actions_list[i]
-        gc_actions = gc_actions_list[i]
+        fig, ax = plt.subplots(1, 4, figsize=(16, 6))
+
+        # XY trajectories.
+        pred_actions = actions_list[i]
         action_label = to_numpy(batch_action_label[i])
         traj_list = np.concatenate(
-            [
-                uc_actions,
-                gc_actions,
-                action_label[None],
-            ],
-            axis=0,
-        )
-        traj_colors = (
-            ["red"] * len(uc_actions) + ["green"] * len(gc_actions) + ["magenta"]
-        )
-        traj_alphas = [0.1] * (len(uc_actions) + len(gc_actions)) + [1.0]
-        point_list = [np.array([0, 0]), to_numpy(batch_goal_pos[i])]
-        point_colors = ["green", "red"]
-        point_alphas = [1.0, 1.0]
+            [pred_actions, action_label[None]], axis=0
+        )[..., :2]
+
+        # Connect every trajectory to the current position.
+        origin = np.zeros((len(traj_list), 1, 2))
+        traj_list = np.concatenate([origin, traj_list], axis=1)
+
         plot_trajs_and_points(
             ax=ax[0],
             list_trajs=traj_list,
-            list_points=point_list,
-            traj_colors=traj_colors,
-            point_colors=point_colors,
+            list_points=[np.array([0, 0])],
+            traj_colors=["tab:blue"] * len(pred_actions) + ["magenta"],
+            point_colors=["black"],
             traj_labels=None,
             point_labels=None,
             quiver_freq=0,
-            traj_alphas=traj_alphas,
-            point_alphas=point_alphas,
+            traj_alphas=[0.2] * len(pred_actions) + [1.0],
+            point_alphas=[1.0],
         )
-        obs_image = to_numpy(batch_viz_obs_images[i])
-        goal_image = to_numpy(batch_viz_goal_images[i])
-        obs_image = np.moveaxis(obs_image, 0, -1)
-        goal_image = np.moveaxis(goal_image, 0, -1)
-        ax[1].imshow(obs_image)
-        ax[2].imshow(goal_image)
-        ax[0].set_title("action predictions")
-        ax[1].set_title("observation")
-        ax[2].set_title(
-            f"goal: label={np_distance_labels[i]} gc_dist={gc_distances_avg[i]:.2f}±{gc_distances_std[i]:.2f}"
+        ax[0].set_box_aspect(1)
+        ax[0].set_xlabel("Local X")
+        ax[0].set_ylabel("Local Y")
+        ax[0].grid(alpha=0.2)
+        ax[0].legend(
+            handles=[
+                Line2D([0], [0], color="tab:blue", label="Predicted samples"),
+                Line2D([0], [0], color="magenta", label="Ground truth"),
+                Line2D(
+                    [0], [0], color="black", marker="o",
+                    linestyle="none", label="Current position",
+                ),
+            ],
+            loc="upper left",
+            bbox_to_anchor=(0, -0.18),
+            frameon=False,
+            fontsize=8,
         )
 
-        # make the plot large
-        fig.set_size_inches(18.5, 10.5)
+        # RGB is already in [0, 1], before ImageNet standardization.
+        rgb_image = np.moveaxis(to_numpy(batch_viz_obs_rgb[i]), 0, -1)
+        ax[1].imshow(rgb_image)
+
+        # Recover depth in meters from log(1 + depth) / log(101).
+        depth_image = to_numpy(batch_viz_obs_depth[i, 0])
+        depth_image = np.expm1(depth_image * np.log(101.0))
+        ax[2].imshow(colorize_depth(depth_image, depth_max))
+
+        colorbar_axis = ax[2].inset_axes([0, -0.12, 1, 0.04])
+        fig.colorbar(
+            plt.cm.ScalarMappable(
+                norm=Normalize(0, depth_max),
+                cmap=depth_colormap,
+            ),
+            cax=colorbar_axis,
+            orientation="horizontal",
+            label="Depth (m)",
+        )
+        colorbar_axis.tick_params(labelsize=8)
+        ax[2].text(
+            0.5, -0.32,
+            f"Black: invalid / padding; clipped at {depth_max:g} m",
+            transform=ax[2].transAxes,
+            ha="center",
+            fontsize=8,
+        )
+
+        # Semantic IDs: 0 is padding, 1..133 are real classes.
+        semantic_labels = to_numpy(batch_viz_obs_semantic[i])
+        ax[3].imshow(palette[semantic_labels], interpolation="nearest")
+        ax[3].legend(
+            handles=[
+                Patch(
+                    facecolor=palette[label] / 255.0,
+                    label=CLASS_NAMES[label],
+                )
+                for label in np.unique(semantic_labels)
+            ],
+            loc="upper left",
+            bbox_to_anchor=(0, -0.02),
+            ncol=2,
+            frameon=False,
+            fontsize=8,
+        )
+
+        for axis, title in zip(
+            ax, ["XY trajectories", "Current RGB", "Depth", "Semantic labels"]
+        ):
+            axis.set_title(title)
+        for axis in ax[1:]:
+            axis.axis("off")
+
+        # Save locally and optionally upload to W&B.
+        fig.subplots_adjust(
+            left=0.05, right=0.99, top=0.9, bottom=0.32, wspace=0.25
+        )
         save_path = os.path.join(visualize_path, f"sample_{i}.png")
-        plt.savefig(save_path)
-        wandb_list.append(wandb.Image(save_path))
+        fig.savefig(save_path, bbox_inches="tight")
+        if use_wandb:
+            wandb_list.append(wandb.Image(save_path))
         plt.close(fig)
 
-    if len(wandb_list) > 0 and use_wandb:
+    if wandb_list and use_wandb:
         wandb.log({f"{eval_type}_action_samples": wandb_list}, commit=False)
-
-
-
