@@ -6,13 +6,32 @@ action_stats:
   min: [-2.5, -4, -1, -1, -1, -1, -1, -1, -1]
   max: [5, 4, 1, 1, 1, 1, 1, 1, 1]
 
-
-go_stanford:
-  metric_waypoint_spacing: 0.12
+# Dataset scales: native frame cadence, XY distance in meters.
+# Estimation only: exclude low-motion 1 s windows (diameter < 0.10 m),
+# speeds > 3 m/s, invalid poses and gaps > 3 x per-trajectory median dt.
+# Average surviving original adjacent pairs across all organized trajectories.
+# These values do not remove frames from the training loader.
 
 egowalk:
-  data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/egowalk"
-  metric_waypoint_spacing: 0.25 
+  data_folder: "E:/nav_dataset/egowalk"
+  metric_waypoint_spacing: 0.230030
+
 coda:
-  data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/coda"
-  metric_waypoint_spacing: 0.25
+  data_folder: "E:/nav_dataset/coda"
+  metric_waypoint_spacing: 0.101792
+
+crocodl_ios:
+  data_folder: "E:/nav_dataset/crocodl_ios"
+  metric_waypoint_spacing: 0.153590
+
+egonav:
+  data_folder: "E:/nav_dataset/egonav"
+  metric_waypoint_spacing: 0.047572
+
+lamar_ios:
+  data_folder: "E:/nav_dataset/lamar_ios"
+  metric_waypoint_spacing: 0.086325
+
+openloris_scene:
+  data_folder: "E:/nav_dataset/openloris_scene"
+  metric_waypoint_spacing: 0.024498
