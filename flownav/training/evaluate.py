@@ -100,7 +100,7 @@ def evaluate(
             actions = actions.to(device)
 
             obs_cond = ema_model(
-                "vision_encoder",
+                func_name="vision_encoder",
                 obs_rgb=batch_obs_rgb,
                 obs_depth=batch_obs_depth,
                 obs_semantic=batch_obs_semantic,
@@ -117,7 +117,7 @@ def evaluate(
             FM = ConditionalFlowMatcher(sigma=0.0)
             t, xt, ut = FM.sample_location_and_conditional_flow(x0=noise, x1=naction)
             vt = ema_model(
-                "noise_pred_net", sample=xt, timestep=t, global_cond=obs_cond
+                func_name="noise_pred_net", sample=xt, timestep=t, global_cond=obs_cond
             )
 
             # flow loss

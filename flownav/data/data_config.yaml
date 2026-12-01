@@ -6,20 +6,13 @@ action_stats:
   min: [-2.5, -4, -1, -1, -1, -1, -1, -1, -1]
   max: [5, 4, 1, 1, 1, 1, 1, 1, 1]
 
-recon:
-  metric_waypoint_spacing: 0.25 
-
-scand:
-  metric_waypoint_spacing: 0.38
-
-tartan_drive:
-  metric_waypoint_spacing: 0.72
 
 go_stanford:
   metric_waypoint_spacing: 0.12
 
 egowalk:
   data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/egowalk"
-
+  metric_waypoint_spacing: 0.25 
 coda:
   data_folder: "D:/navigation/数据处理实验/rgbd_samples_20261105/organized_datasets/coda"
+  metric_waypoint_spacing: 0.25

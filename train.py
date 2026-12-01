@@ -195,10 +195,17 @@ def main(config: dict) -> None:
                 )
             )
         latest_checkpoint = torch.load(latest_path)
-        if "model" in latest_checkpoint:
-            model.load_state_dict(latest_checkpoint["model"], strict=True)
-        else:
-            model.load_state_dict(latest_checkpoint, strict=True)
+        state_dict = (
+            latest_checkpoint["model"]
+            if "model" in latest_checkpoint
+            else latest_checkpoint
+        )
+        state_dict = {
+            key.removeprefix("module."): value
+            for key, value in state_dict.items()
+        }
+        model.load_state_dict(state_dict, strict=True)
+
         if "epoch" in latest_checkpoint:
             current_epoch = latest_checkpoint["epoch"] + 1
         if "optimizer" in latest_checkpoint:

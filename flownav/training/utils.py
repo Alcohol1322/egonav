@@ -354,7 +354,7 @@ def model_output(
     use_wandb: bool,
 ) -> dict[str, torch.Tensor]:
     obs_cond = model(
-        "vision_encoder",
+        func_name="vision_encoder",
         obs_rgb=batch_obs_rgb,
         obs_depth=batch_obs_depth,
         obs_semantic=batch_obs_semantic,
@@ -368,7 +368,10 @@ def model_output(
         output = torch.randn((len(obs_cond), pred_horizon, action_dim), device=device)
         traj = torchdiffeq.odeint(
             lambda t, x: model.forward(
-                "noise_pred_net", sample=x, timestep=t, global_cond=obs_cond
+                func_name="noise_pred_net", 
+                sample=x, 
+                timestep=t.unsqueeze(-1).repeat(x.shape[0]),
+                global_cond=obs_cond
             ),
             output,
             torch.linspace(0, 1, 10, device=device),
