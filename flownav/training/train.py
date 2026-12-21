@@ -8,6 +8,7 @@ from torch.optim import Adam
 from torch.utils.data import DataLoader
 from torchcfm.conditional_flow_matching import ConditionalFlowMatcher
 from torchvision import transforms
+from flownav.training.future_rgb import joint_loss, save_rgb_preview
 from flownav.training.logger import Logger
 from flownav.training.utils import (
     EMAModel,
@@ -38,6 +39,7 @@ def train(
     image_log_freq: int = 1000,
     num_images_log: int = 8,
     use_wandb: bool = True,
+    rgb_loss_weight: float | None = None,
 ):
     model.train()
     base_model = model.module if isinstance(model, nn.DataParallel) else model
@@ -81,7 +83,7 @@ def train(
         colour="magenta",
     ) as tepoch:
         for i, data in enumerate(tepoch):
-            obs_rgb, obs_depth, obs_semantic, actions, dataset_index = data
+            obs_rgb, obs_depth, obs_semantic, actions, dataset_index, *rgb_targets = data
 
             # get the last obs rgb for visualization
             batch_viz_obs_rgb = obs_rgb[:, -1]
@@ -116,7 +118,9 @@ def train(
 
             # flow loss
             flow_loss = F.mse_loss(vt, ut)
-            loss = flow_loss
+            loss, rgb_loss, prediction = joint_loss(
+                model, obs_cond, flow_loss, rgb_targets, rgb_loss_weight
+            )
 
 
             # Optimize
@@ -128,13 +132,14 @@ def train(
             ema_model.step(model)
 
             # Logging
-            loss_cpu = loss.item()
-            tepoch.set_postfix(loss=loss_cpu)
+            metrics = {"total_loss": loss.item(), "flow_loss": flow_loss.item()}
+            if rgb_loss is not None:
+                metrics["rgb_loss"] = rgb_loss.item()
+            tepoch.set_postfix(metrics)
             if use_wandb:
-                wandb.log({"total_loss": loss_cpu})
-                wandb.log({"flow_loss": flow_loss.item()})
+                wandb.log(metrics)
 
-            if i % print_log_freq == 0:
+            if print_log_freq and i % print_log_freq == 0:
                 losses = compute_losses(
                     ema_model=ema_model.averaged_model,
                     batch_obs_rgb=batch_obs_rgb,
@@ -162,6 +167,8 @@ def train(
                     wandb.log(data_log, commit=True)
 
             if image_log_freq != 0 and i % image_log_freq == 0:
+                if prediction is not None:
+                    save_rgb_preview(prediction, rgb_targets, project_folder, "train", epoch, i)
                 visualize_action_distribution(
                     ema_model=ema_model.averaged_model,
                     batch_obs_rgb=batch_obs_rgb,

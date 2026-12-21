@@ -135,7 +135,7 @@ def transform_images(
     return viz_img, transf_img
 
 
-def resize_and_pad(img, image_resize_size, data_type="rgb"):
+def _padded_image(img, image_resize_size, data_type):
     if data_type == "rgb":
         img = img.convert("RGB")
         method = Image.Resampling.LANCZOS
@@ -150,7 +150,23 @@ def resize_and_pad(img, image_resize_size, data_type="rgb"):
     # keep the centering rule
     dw = image_resize_size[0] - img.width
     dh = image_resize_size[1] - img.height
-    img = TF.pad(img, [dw // 2, dh // 2, dw - dw // 2, dh - dh // 2], fill=0)
+    padding = [dw // 2, dh // 2, dw - dw // 2, dh - dh // 2]
+    return TF.pad(img, padding, fill=0), padding
+
+
+def load_rgb_target(path: io.BytesIO, image_size: Tuple[int, int]):
+    """Return unnormalized RGB and a mask based on padding, including real black pixels."""
+    with Image.open(path) as img:
+        padded, (left, top, right, bottom) = _padded_image(img, image_size, "rgb")
+        rgb = TF.to_tensor(padded)
+    width, height = image_size
+    valid = torch.zeros((1, height, width), dtype=torch.bool)
+    valid[:, top:height - bottom, left:width - right] = True
+    return rgb, valid
+
+
+def resize_and_pad(img, image_resize_size, data_type="rgb"):
+    img, _ = _padded_image(img, image_resize_size, data_type)
 
     if data_type == "rgb":
         return TF.to_tensor(img)

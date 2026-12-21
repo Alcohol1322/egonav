@@ -56,6 +56,12 @@ action:
 len_traj_pred: 8
 learn_angle: True
 
+# Predict one 64x64 RGB frame per future waypoint from a single pooled token.
+# Disable to run the original flow-only model and skip loading future images.
+future_rgb:
+  enabled: true
+  loss_weight: 0.5
+
 # dataset specific parameters
 image_size: [256, 256] # width, height
 datasets:

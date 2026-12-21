@@ -33,6 +33,7 @@ def main_loop(
     use_wandb: bool = True,
     eval_fraction: float = 0.25,
     eval_freq: int = 1,
+    rgb_loss_weight: float | None = None,
 ) -> None:
     # Set saving paths
     latest_path = os.path.join(project_folder, "latest.pth")
@@ -64,6 +65,7 @@ def main_loop(
                 image_log_freq=image_log_freq,
                 num_images_log=num_images_log,
                 use_wandb=use_wandb,
+                rgb_loss_weight=rgb_loss_weight,
             )
             lr_scheduler.step()
 
@@ -110,6 +112,7 @@ def main_loop(
                     image_log_freq=image_log_freq,
                     use_wandb=use_wandb,
                     eval_fraction=eval_fraction,
+                    rgb_loss_weight=rgb_loss_weight,
                 )
 
         # Log the current learning rate

@@ -17,6 +17,7 @@ from torchvision import transforms
 from flownav.data.vint_dataset import ViNT_Dataset
 from flownav.models.nomad import NoMaD
 from flownav.models.nomad_vint import NoMaD_ViNT, replace_bn_with_gn
+from flownav.models.visual_decoder import FutureRGBDecoder
 from flownav.training.loop import main_loop
 from warmup_scheduler import GradualWarmupScheduler
 
@@ -63,6 +64,9 @@ def main(config: dict) -> None:
     )
 
     # Load the data
+    rgb_config = config.get("future_rgb", {})
+    predict_rgb = rgb_config.get("enabled", False)
+    rgb_loss_weight = float(rgb_config.get("loss_weight", 0.1)) if predict_rgb else None
     train_dataset = []
     test_dataloaders = {}
     for dataset_name in config["datasets"]:
@@ -85,6 +89,7 @@ def main(config: dict) -> None:
                     context_type=config["context_type"],
                     end_slack=data_config["end_slack"],
                     normalize=config["normalize"],
+                    future_rgb_size=FutureRGBDecoder.image_size if predict_rgb else None,
                 )
                 if data_split_type == "train":
                     train_dataset.append(dataset)
@@ -159,6 +164,7 @@ def main(config: dict) -> None:
     model = NoMaD(
         vision_encoder=vision_encoder,
         noise_pred_net=noise_pred_net,
+        rgb_horizon=config["len_traj_pred"] if predict_rgb else None,
     )
     lr = float(config["lr"])
     config["optimizer"] = config["optimizer"].lower()
@@ -240,6 +246,7 @@ def main(config: dict) -> None:
         use_wandb=config["use_wandb"],
         eval_fraction=config["eval_fraction"],
         eval_freq=config["eval_freq"],
+        rgb_loss_weight=rgb_loss_weight,
     )
     click.echo(
         click.style(

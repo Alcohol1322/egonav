@@ -13,9 +13,13 @@ from torch.utils.data import Dataset
 
 from flownav.data.data_utils import (
     img_path_to_data,
+    load_rgb_target,
     get_data_path,
     to_local_coords,
 )
+
+
+MAX_FRAME_STEP_M = 1.0
 
 
 class ViNT_Dataset(Dataset):
@@ -36,6 +40,7 @@ class ViNT_Dataset(Dataset):
         context_type: str = "temporal",
         end_slack: int = 0,
         normalize: bool = True,
+        future_rgb_size: Tuple[int, int] | None = None,
     ):
         # Initialize dataset parameters
         self.data_folder = data_folder
@@ -52,6 +57,7 @@ class ViNT_Dataset(Dataset):
 
         # Initialize traj parameters
         self.image_size = image_size
+        self.future_rgb_size = future_rgb_size
         self.waypoint_spacing = waypoint_spacing
         self.distance_categories = list(
             range(min_dist_cat, max_dist_cat + 1, self.waypoint_spacing)
@@ -153,9 +159,19 @@ class ViNT_Dataset(Dataset):
             for goal_time in range(0, traj_len):
                 goals_index.append((traj_name, goal_time))
 
+            # Split only at missing poses or large steps between consecutive raw frames.
+            pos = traj_data["position"]
+            valid = np.isfinite(pos).all(axis=1) & np.isfinite(traj_data["rotation_6d"]).all(axis=1)
+            step = np.linalg.norm(np.diff(pos, axis=0), axis=1)
+            connected = valid[:-1] & valid[1:] & (step <= MAX_FRAME_STEP_M)
+            segment = np.r_[0, np.cumsum(~connected)]
+
             begin_time = self.context_size * self.waypoint_spacing
-            end_time = traj_len - self.end_slack - self.len_traj_pred * self.waypoint_spacing
+            future_span = self.len_traj_pred * self.waypoint_spacing
+            end_time = traj_len - self.end_slack - future_span
             for curr_time in range(begin_time, end_time):
+                if segment[curr_time - begin_time] != segment[curr_time + future_span]:
+                    continue
                 max_goal_distance = min(
                     self.max_dist_cat * self.waypoint_spacing, traj_len - curr_time - 1
                 )
@@ -167,7 +183,9 @@ class ViNT_Dataset(Dataset):
     def _load_index(self) -> None:
         index_to_data_path = os.path.join(
             self.data_split_folder,
-            f"dataset_dist_{self.min_dist_cat}_to_{self.max_dist_cat}_context_{self.context_type}_n{self.context_size}_slack_{self.end_slack}.pkl",
+            f"dataset_dist_{self.min_dist_cat}_to_{self.max_dist_cat}_context_{self.context_type}"
+            f"_n{self.context_size}_slack_{self.end_slack}"
+            f"_horizon_{self.len_traj_pred}_spacing_{self.waypoint_spacing}_step{MAX_FRAME_STEP_M}m.pkl",
         )
         try:
             # load the index_to_data if it already exists (to save time)
@@ -182,23 +200,27 @@ class ViNT_Dataset(Dataset):
             with open(index_to_data_path, "wb") as f:
                 pickle.dump((self.index_to_data, self.goals_index), f)
 
-    def _load_image(self, trajectory_name, time, data_type: str = "rgb"):
+    def _image_bytes(self, trajectory_name, time, data_type: str) -> io.BytesIO:
         image_path = get_data_path(self.data_folder, trajectory_name, time, data_type)
+        with self._image_cache.begin() as txn:
+            image_buffer = txn.get(image_path.encode())
+        if image_buffer is None:
+            raise FileNotFoundError(f"Image missing from LMDB cache: {image_path}")
+        return io.BytesIO(image_buffer)
 
-        try:
-            with self._image_cache.begin() as txn:
-                image_buffer = txn.get(image_path.encode())
-                image_bytes = bytes(image_buffer)
-            image_bytes = io.BytesIO(image_bytes)
-            return img_path_to_data(image_bytes, self.image_size, data_type=data_type)
-        except TypeError:
-            click.echo(click.style(f"Failed to load image {image_path}", fg="red"))
+    def _load_image(self, trajectory_name, time, data_type: str = "rgb"):
+        image = self._image_bytes(trajectory_name, time, data_type)
+        return img_path_to_data(image, self.image_size, data_type=data_type)
+
+    def _waypoint_times(self, curr_time: int) -> range:
+        """Current pose followed by the future action and RGB target indices."""
+        end = curr_time + self.len_traj_pred * self.waypoint_spacing + 1
+        return range(curr_time, end, self.waypoint_spacing)
 
     def _compute_actions(self, traj_data, curr_time):
-        start_index = curr_time
-        end_index = curr_time + self.len_traj_pred * self.waypoint_spacing + 1
-        rotation_6d = traj_data["rotation_6d"][start_index : end_index : self.waypoint_spacing]
-        positions = traj_data["position"][start_index : end_index : self.waypoint_spacing]
+        times = self._waypoint_times(curr_time)
+        rotation_6d = traj_data["rotation_6d"][times.start:times.stop:times.step]
+        positions = traj_data["position"][times.start:times.stop:times.step]
 
         if rotation_6d.shape[0] < self.len_traj_pred + 1:
             const_len = self.len_traj_pred + 1 - rotation_6d.shape[0]
@@ -254,7 +276,7 @@ class ViNT_Dataset(Dataset):
     def __len__(self) -> int:
         return len(self.index_to_data)
 
-    def __getitem__(self, i: int) -> Tuple[torch.Tensor]:
+    def __getitem__(self, i: int) -> Tuple[torch.Tensor, ...]:
         f_curr, curr_time,_ = self.index_to_data[i]
 
         # Load images
@@ -288,10 +310,20 @@ class ViNT_Dataset(Dataset):
             actions.astype(dtype=np.float32), dtype=torch.float32
         )
 
-        return (
+        sample = (
             torch.as_tensor(obs_rgb, dtype=torch.float32),
             torch.as_tensor(obs_depth, dtype=torch.float32),
             torch.as_tensor(obs_semantic, dtype=torch.int64),
             actions_torch,
             torch.as_tensor(self.dataset_index, dtype=torch.int64),
         )
+        if self.future_rgb_size is None:
+            return sample
+
+        # Keep the future strictly on the supervision side, in waypoint order.
+        targets = [
+            load_rgb_target(self._image_bytes(f_curr, t, "rgb"), self.future_rgb_size)
+            for t in self._waypoint_times(curr_time)[1:]
+        ]
+        frames, masks = zip(*targets)
+        return sample + (torch.stack(frames), torch.stack(masks))

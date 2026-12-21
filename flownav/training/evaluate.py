@@ -9,6 +9,7 @@ import wandb
 from torch.utils.data import DataLoader
 from torchcfm.conditional_flow_matching import ConditionalFlowMatcher
 from torchvision import transforms
+from flownav.training.future_rgb import joint_loss, save_rgb_preview
 from flownav.training.logger import Logger
 from flownav.training.utils import (
     EMAModel,
@@ -23,6 +24,7 @@ from flownav.training.utils import (
     to_numpy,
 )
 
+@torch.no_grad()
 def evaluate(
     eval_type: str,
     ema_model: EMAModel,
@@ -38,6 +40,7 @@ def evaluate(
     num_images_log: int = 8,
     eval_fraction: float = 0.25,
     use_wandb: bool = True,
+    rgb_loss_weight: float | None = None,
 ):
 
     ema_model = ema_model.averaged_model
@@ -86,7 +89,7 @@ def evaluate(
         colour="blue",
     ) as tepoch:
         for i, data in enumerate(tepoch):
-            obs_rgb, obs_depth, obs_semantic, actions, dataset_index = data
+            obs_rgb, obs_depth, obs_semantic, actions, dataset_index, *rgb_targets = data
 
             # Split the observation image into RGB channels
             batch_viz_obs_rgb = obs_rgb[:, -1]
@@ -122,16 +125,19 @@ def evaluate(
 
             # flow loss
             flow_loss = F.mse_loss(vt, ut)
-            loss = flow_loss
+            loss, rgb_loss, prediction = joint_loss(
+                ema_model, obs_cond, flow_loss, rgb_targets, rgb_loss_weight
+            )
 
             # Logging
-            loss_cpu = loss.item()
-            tepoch.set_postfix(loss=loss_cpu)
+            metrics = {"total_eval_loss": loss.item(), "flow_eval_loss": flow_loss.item()}
+            if rgb_loss is not None:
+                metrics["rgb_eval_loss"] = rgb_loss.item()
+            tepoch.set_postfix(metrics)
             if use_wandb:
-                wandb.log({"total_eval_loss": loss_cpu})
-                wandb.log({"flow_eval_loss": flow_loss.item()})
+                wandb.log(metrics)
 
-            if i % print_log_freq == 0 and print_log_freq != 0:
+            if print_log_freq and i % print_log_freq == 0:
                 losses = compute_losses(
                     ema_model=ema_model,
                     batch_obs_rgb=batch_obs_rgb,
@@ -160,6 +166,8 @@ def evaluate(
                     wandb.log(data_log, commit=True)
 
             if image_log_freq != 0 and i % image_log_freq == 0:
+                if prediction is not None:
+                    save_rgb_preview(prediction, rgb_targets, project_folder, eval_type, epoch, i)
                 visualize_action_distribution(
                     ema_model=ema_model,
                     batch_obs_rgb=batch_obs_rgb,
