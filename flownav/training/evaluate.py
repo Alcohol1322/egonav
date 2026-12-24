@@ -12,6 +12,7 @@ from torchvision import transforms
 from flownav.training.future_rgb import joint_loss, save_rgb_preview
 from flownav.training.logger import Logger
 from flownav.training.utils import (
+    prepare_observations,
     EMAModel,
     get_delta,
     normalize_data,
@@ -96,11 +97,9 @@ def evaluate(
             batch_viz_obs_depth = obs_depth
             batch_viz_obs_semantic = obs_semantic
 
-            batch_obs_rgb = transform(obs_rgb).to(device)
-            batch_obs_depth = depth_transform(obs_depth).to(device)
-            batch_obs_semantic = obs_semantic.to(device)
-
-            actions = actions.to(device)
+            batch_obs_rgb, batch_obs_depth, batch_obs_semantic = prepare_observations(
+                obs_rgb, obs_depth, obs_semantic, device, transform, depth_transform
+            )
 
             obs_cond = ema_model(
                 func_name="vision_encoder",
@@ -109,9 +108,10 @@ def evaluate(
                 obs_semantic=batch_obs_semantic,
             )
 
+            # Keep actions on CPU for get_delta instead of copying them back.
             deltas = get_delta(to_numpy(actions))
             ndeltas = normalize_data(deltas, ACTION_STATS)
-            naction = from_numpy(ndeltas).to(device)
+            naction = from_numpy(ndeltas).to(device, non_blocking=True)
             # Sample noise to add to actions
             noise = torch.randn(naction.shape, device=device)
 

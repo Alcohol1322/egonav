@@ -152,16 +152,24 @@ class NoMaD_ViNT(nn.Module):
         backbone = self.rgb_encoder.backbone
 
         with torch.no_grad():
-            rgb = obs_rgb.reshape(B * T, C, H, W)
-            rope = backbone.rope_embeddings(rgb)
-            rgb_encoding = backbone.patch_embed(rgb)
+            # Scope TF32 matmuls to the frozen backbone on this single-GPU run.
+            enable_tf32 = obs_rgb.is_cuda and not torch.backends.cuda.matmul.allow_tf32
+            if enable_tf32:
+                torch.backends.cuda.matmul.allow_tf32 = True
+            try:
+                rgb = obs_rgb.reshape(B * T, C, H, W)
+                rope = backbone.rope_embeddings(rgb)
+                rgb_encoding = backbone.patch_embed(rgb)
 
-            for layer in backbone.blocks:
-                rgb_encoding = layer(
-                    rgb_encoding,
-                    attention_mask=None,
-                    position_embeddings=rope,
-                )
+                for layer in backbone.blocks:
+                    rgb_encoding = layer(
+                        rgb_encoding,
+                        attention_mask=None,
+                        position_embeddings=rope,
+                    )
+            finally:
+                if enable_tf32:
+                    torch.backends.cuda.matmul.allow_tf32 = False
 
             rgb_encoding = backbone.norm(rgb_encoding)
 

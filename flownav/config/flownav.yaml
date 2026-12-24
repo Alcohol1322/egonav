@@ -5,11 +5,12 @@ run_name: egonav
 # training setup
 use_wandb: False # set to false if you don't want to log to wandb
 train: True
-batch_size: 512
-eval_batch_size: 512
+batch_size: 256
+eval_batch_size: 256
 epochs: 30
 gpu_ids: [0]
-num_workers: 8
+num_workers: 16
+eval_num_workers: 8
 lr: 1e-4
 optimizer: adamw
 clipping: False
@@ -65,16 +66,40 @@ future_rgb:
 # dataset specific parameters
 image_size: [256, 256] # width, height
 datasets:
-  dataset_a:
-    data_folder: /data/navigation/dataset_a
-    train: flownav/data/data_splits/dataset_a/train
-    test: flownav/data/data_splits/dataset_a/test
+  egowalk:
+    data_folder: /workspace/navprep/datasets/egowalk
+    train: flownav/data/data_splits/egowalk/train
+    test: flownav/data/data_splits/egowalk/test
     end_slack: 0
     waypoint_spacing: 1
-  dataset_b:
-    data_folder: /data/navigation/dataset_b
-    train: flownav/data/data_splits/dataset_b/train
-    test: flownav/data/data_splits/dataset_b/test
+  coda:
+    data_folder: /workspace/navprep/datasets/coda
+    train: flownav/data/data_splits/coda/train
+    test: flownav/data/data_splits/coda/test
+    end_slack: 0
+    waypoint_spacing: 1
+  crocodl_ios:
+    data_folder: /workspace/navprep/datasets/crocodl_ios
+    train: flownav/data/data_splits/crocodl_ios/train
+    test: flownav/data/data_splits/crocodl_ios/test
+    end_slack: 0
+    waypoint_spacing: 1
+  egonav:
+    data_folder: /workspace/navprep/datasets/egonav
+    train: flownav/data/data_splits/egonav/train
+    test: flownav/data/data_splits/egonav/test
+    end_slack: 0
+    waypoint_spacing: 1
+  lamar_ios:
+    data_folder: /workspace/navprep/datasets/lamar_ios
+    train: flownav/data/data_splits/lamar_ios/train
+    test: flownav/data/data_splits/lamar_ios/test
+    end_slack: 0
+    waypoint_spacing: 1
+  openloris_scene:
+    data_folder: /workspace/navprep/datasets/openloris_scene
+    train: flownav/data/data_splits/openloris_scene/train
+    test: flownav/data/data_splits/openloris_scene/test
     end_slack: 0
     waypoint_spacing: 1
 

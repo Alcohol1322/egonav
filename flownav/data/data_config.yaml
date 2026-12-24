@@ -13,25 +13,25 @@ action_stats:
 # These values do not remove frames from the training loader.
 
 egowalk:
-  data_folder: "E:/nav_dataset/egowalk"
+  data_folder: "/workspace/navprep/datasets/egowalk"
   metric_waypoint_spacing: 0.230030
 
 coda:
-  data_folder: "E:/nav_dataset/coda"
+  data_folder: "/workspace/navprep/datasets/coda"
   metric_waypoint_spacing: 0.101792
 
 crocodl_ios:
-  data_folder: "E:/nav_dataset/crocodl_ios"
+  data_folder: "/workspace/navprep/datasets/crocodl_ios"
   metric_waypoint_spacing: 0.153590
 
 egonav:
-  data_folder: "E:/nav_dataset/egonav"
+  data_folder: "/workspace/navprep/datasets/egonav"
   metric_waypoint_spacing: 0.047572
 
 lamar_ios:
-  data_folder: "E:/nav_dataset/lamar_ios"
+  data_folder: "/workspace/navprep/datasets/lamar_ios"
   metric_waypoint_spacing: 0.086325
 
 openloris_scene:
-  data_folder: "E:/nav_dataset/openloris_scene"
+  data_folder: "/workspace/navprep/datasets/openloris_scene"
   metric_waypoint_spacing: 0.024498

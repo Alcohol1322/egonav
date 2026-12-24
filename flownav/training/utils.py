@@ -101,6 +101,17 @@ class EMAModel:
 
 
         
+def prepare_observations(rgb, depth, semantic, device, transform, depth_transform):
+    """Transfer compact observations before applying the existing normalizers."""
+    rgb = rgb.to(device, non_blocking=True)
+    depth = depth.to(device, non_blocking=True)
+    semantic = semantic.to(device, non_blocking=True)
+    if rgb.dtype == torch.uint8:
+        # Tensor division matches CPU to_tensor for every uint8 value.
+        rgb = rgb.float().div_(torch.full((), 255.0, device=rgb.device))
+    return transform(rgb), depth_transform(depth), semantic
+
+
 def to_numpy(tensor: torch.Tensor) -> np.ndarray:
     return tensor.detach().cpu().numpy()
 

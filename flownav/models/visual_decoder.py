@@ -25,9 +25,17 @@ class VisualTokenizer(nn.Module):
         return self.norm(pooled + self.ffn(pooled))
 
 
+class _RGBUpsample(nn.Upsample):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Only change CUDA storage layout, keeping NCHW dimensions and interpolation.
+        if x.is_cuda:
+            x = x.contiguous(memory_format=torch.channels_last)
+        return super().forward(x)
+
+
 def _upsample(in_channels: int, out_channels: int) -> nn.Sequential:
     return nn.Sequential(
-        nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+        _RGBUpsample(scale_factor=2, mode="bilinear", align_corners=False),
         nn.Conv2d(in_channels, out_channels, 3, padding=1),
         nn.GroupNorm(8, out_channels),
         nn.GELU(),

@@ -11,6 +11,7 @@ import lmdb
 import torch
 from torch.utils.data import Dataset
 
+from flownav.data.rgb_cache import cache_dir, open_rgb, read_rgb_u8
 from flownav.data.data_utils import (
     img_path_to_data,
     load_rgb_target,
@@ -41,6 +42,7 @@ class ViNT_Dataset(Dataset):
         end_slack: int = 0,
         normalize: bool = True,
         future_rgb_size: Tuple[int, int] | None = None,
+        compact_rgb: bool = False,
     ):
         # Initialize dataset parameters
         self.data_folder = data_folder
@@ -58,6 +60,7 @@ class ViNT_Dataset(Dataset):
         # Initialize traj parameters
         self.image_size = image_size
         self.future_rgb_size = future_rgb_size
+        self.compact_rgb = compact_rgb
         self.waypoint_spacing = waypoint_spacing
         self.distance_categories = list(
             range(min_dist_cat, max_dist_cat + 1, self.waypoint_spacing)
@@ -144,6 +147,9 @@ class ViNT_Dataset(Dataset):
         # Reopen the cache file in read-only mode
         self._image_cache: lmdb.Environment = lmdb.open(
             cache_filename, readonly=True, max_readers=256
+        )
+        self._rgb_dir = cache_dir(
+            self.data_split_folder, self.dataset_name, self.image_size, self.future_rgb_size
         )
 
     def _build_index(self, use_tqdm: bool = True):
@@ -294,7 +300,23 @@ class ViNT_Dataset(Dataset):
         else:
             raise ValueError(f"Invalid context type {self.context_type}")
 
-        obs_rgb = torch.stack([self._load_image(f, t, data_type="rgb") for f, t in context], dim=0)
+        # Older serialized datasets expect float observations in [0, 1].
+        compact = getattr(self, "compact_rgb", False)
+        root = getattr(self, "_rgb_dir", None)
+        cached = root / f_curr if root is not None else None
+        future = None
+        if cached is not None and cached.is_dir():
+            images, future = open_rgb(cached)
+            # NumPy advanced indexing copies only the requested frames.
+            obs_rgb = torch.from_numpy(images[context_times])
+            if not compact:
+                obs_rgb = obs_rgb.float().div_(255)
+        elif compact:
+            obs_rgb = torch.from_numpy(np.stack([
+                read_rgb_u8(self._image_bytes(f, t, "rgb"), self.image_size) for f, t in context
+            ]))
+        else:
+            obs_rgb = torch.stack([self._load_image(f, t, data_type="rgb") for f, t in context], dim=0)
         obs_depth = self._load_image(f_curr, curr_time, data_type="depth")
         obs_semantic = self._load_image(f_curr, curr_time, data_type="semantic")
 
@@ -311,7 +333,7 @@ class ViNT_Dataset(Dataset):
         )
 
         sample = (
-            torch.as_tensor(obs_rgb, dtype=torch.float32),
+            obs_rgb,
             torch.as_tensor(obs_depth, dtype=torch.float32),
             torch.as_tensor(obs_semantic, dtype=torch.int64),
             actions_torch,
@@ -321,6 +343,10 @@ class ViNT_Dataset(Dataset):
             return sample
 
         # Keep the future strictly on the supervision side, in waypoint order.
+        if future is not None:
+            target = torch.from_numpy(future[list(self._waypoint_times(curr_time)[1:])])
+            return sample + (target[:, :3].float().div_(255), target[:, 3:].bool())
+
         targets = [
             load_rgb_target(self._image_bytes(f_curr, t, "rgb"), self.future_rgb_size)
             for t in self._waypoint_times(curr_time)[1:]

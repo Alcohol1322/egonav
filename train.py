@@ -90,6 +90,7 @@ def main(config: dict) -> None:
                     end_slack=data_config["end_slack"],
                     normalize=config["normalize"],
                     future_rgb_size=FutureRGBDecoder.image_size if predict_rgb else None,
+                    compact_rgb=device.type == "cuda",
                 )
                 if data_split_type == "train":
                     train_dataset.append(dataset)
@@ -102,8 +103,10 @@ def main(config: dict) -> None:
     train_loader = DataLoader(
         dataset=train_dataset,
         batch_size=config["batch_size"],
+        pin_memory=device.type == "cuda",
         shuffle=True,
         num_workers=config["num_workers"],
+        prefetch_factor=1 if config["num_workers"] > 0 else None,
         drop_last=False,
         persistent_workers=False,
     )
@@ -120,8 +123,10 @@ def main(config: dict) -> None:
         test_dataloaders[dataset_type] = DataLoader(
             dataset=dataset,
             batch_size=config["eval_batch_size"],
+            pin_memory=device.type == "cuda",
             shuffle=True,
-            num_workers=0,
+            num_workers=config.get("eval_num_workers", 0),
+            prefetch_factor=1 if config.get("eval_num_workers", 0) > 0 else None,
             drop_last=False,
         )
         click.echo(
